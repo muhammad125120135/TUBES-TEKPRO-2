@@ -3,12 +3,30 @@ from contextlib import closing
 from datetime import date, datetime, time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
+from scipy import stats
 
 DB_PATH = Path(__file__).with_name("jadwal_harian.db")
 CATEGORIES = ["Pribadi", "Kerja / Kuliah", "Kesehatan", "Keluarga", "Keuangan", "Lainnya"]
 PRIORITIES = ["Rendah", "Sedang", "Tinggi"]
+
+# Target harian untuk fitur "Peluang target tercapai" (semakin tinggi semakin baik).
+TARGET_METRICS = {
+    "Jumlah langkah": {"column": "steps", "unit": "langkah", "default": 8000.0, "step": 500.0},
+    "Durasi tidur": {"column": "sleep_hours", "unit": "jam", "default": 7.0, "step": 0.5},
+    "Air minum": {"column": "water_glasses", "unit": "gelas", "default": 8.0, "step": 1.0},
+}
+
+# Metrik yang diperiksa pada fitur "Deteksi hari tidak biasa".
+OUTLIER_METRICS = [
+    ("Detak jantung (BPM)", "heart_rate"),
+    ("Berat (kg)", "weight"),
+    ("Tidur (jam)", "sleep_hours"),
+    ("Langkah", "steps"),
+    ("Air (gelas)", "water_glasses"),
+]
 
 
 @st.cache_resource
@@ -220,6 +238,68 @@ with right:
                             st.rerun()
 
 st.divider()
+st.header("Peta jam sibuk")
+st.caption(
+    "Sebaran kegiatan pada tanggal yang dipilih, dihitung per jam. "
+    "Grafik ini membantu melihat jam mana yang padat dan mana yang masih longgar."
+)
+
+if schedules.empty:
+    st.info(
+        "Belum ada jadwal pada tanggal ini, jadi peta jam sibuk belum bisa dibuat.",
+        icon=":material/event_available:",
+    )
+else:
+    schedule_hours = np.array(
+        [int(item.schedule_time.split(":")[0]) for item in schedules.itertuples(index=False)]
+    )
+    hour_counts, _ = np.histogram(schedule_hours, bins=np.arange(25))
+    st.bar_chart(
+        pd.Series(
+            hour_counts,
+            index=[f"{hour:02d}:00" for hour in range(24)],
+            name="Jumlah kegiatan",
+        ),
+        x_label="Jam",
+        y_label="Jumlah kegiatan",
+        color="#2F6B4F",
+        height=240,
+    )
+
+    peak_count = int(hour_counts.max())
+    peak_hours = np.flatnonzero(hour_counts == peak_count)
+    peak_text = ", ".join(f"{hour:02d}:00" for hour in peak_hours[:3])
+    if peak_hours.size > 3:
+        peak_text += f", dan {peak_hours.size - 3} jam lain"
+    st.write(
+        f":material/schedule: **Jam tersibuk:** {peak_text} "
+        f"({peak_count} kegiatan pada jam tersebut)."
+    )
+
+    # Cari celah kosong terpanjang pada rentang 06:00-22:00.
+    free_hours = hour_counts[6:22] == 0
+    longest_len = longest_start = current_len = current_start = 0
+    for offset, is_free in enumerate(free_hours):
+        if is_free:
+            if current_len == 0:
+                current_start = offset
+            current_len += 1
+            if current_len > longest_len:
+                longest_len, longest_start = current_len, current_start
+        else:
+            current_len = 0
+
+    if longest_len == 0:
+        st.write(":material/event_busy: Seluruh jam 06:00-22:00 sudah terisi kegiatan.")
+    else:
+        free_start = 6 + longest_start
+        st.write(
+            f":material/event_available: **Celah terlama:** "
+            f"{free_start:02d}:00-{free_start + longest_len:02d}:00 "
+            f"({longest_len} jam kosong) — cocok untuk kegiatan yang butuh fokus."
+        )
+
+st.divider()
 with st.expander("Lihat data jadwal dalam tabel"):
     schedules = get_schedules(selected_date)
     if schedules.empty:
@@ -316,6 +396,87 @@ else:
         hide_index=True,
         alt="Riwayat pengukuran kesehatan manual per tanggal, terbaru terlebih dahulu",
     )
+
+    st.subheader("Analisis kesehatan")
+    st.caption(
+        "Perhitungan statistik dari riwayat di atas. Hasilnya perkiraan dari data yang Anda catat, "
+        "bukan diagnosis medis."
+    )
+    chance_col, outlier_col = st.columns(2, gap="large")
+
+    with chance_col:
+        st.markdown("#### Peluang target tercapai")
+        st.caption("Memakai sebaran normal dari riwayat Anda untuk memperkirakan peluang mencapai target harian.")
+        metric_label = st.selectbox("Metrik target", list(TARGET_METRICS), key="target_metric")
+        metric_config = TARGET_METRICS[metric_label]
+        target_value = st.number_input(
+            f"Target ({metric_config['unit']})",
+            min_value=0.0,
+            value=float(metric_config["default"]),
+            step=float(metric_config["step"]),
+            key=f"target_value_{metric_config['column']}",
+        )
+
+        samples = health_history[metric_config["column"]].dropna().to_numpy(dtype=float)
+        if samples.size < 3:
+            st.info(
+                f"Butuh minimal 3 catatan {metric_label.lower()} untuk menghitung peluang "
+                f"(sekarang {samples.size})."
+            )
+        elif samples.std(ddof=1) == 0:
+            st.info("Semua catatan bernilai sama, sehingga peluang belum bisa diperkirakan.")
+        else:
+            mean = samples.mean()
+            std = samples.std(ddof=1)
+            # norm.sf = peluang nilai >= target pada distribusi normal.
+            chance = float(stats.norm.sf(target_value, loc=mean, scale=std))
+            st.metric(
+                f"Peluang ≥ {target_value:g} {metric_config['unit']}",
+                f"{chance:.0%}",
+                border=True,
+            )
+            st.caption(
+                f"Dari {samples.size} catatan: rata-rata {mean:.1f} {metric_config['unit']}, "
+                f"simpangan baku {std:.1f}."
+            )
+
+    with outlier_col:
+        st.markdown("#### Deteksi hari tidak biasa")
+        st.caption("Hari ditandai jika nilainya menyimpang lebih dari 2 simpangan baku dari kebiasaan (|z| ≥ 2).")
+
+        outlier_rows = []
+        checked_metrics = []
+        for label, column in OUTLIER_METRICS:
+            metric_data = health_history[["record_date", column]].dropna()
+            # Dengan 7 catatan, nilai |z| baru mungkin melewati 2.
+            if len(metric_data) < 7:
+                continue
+            checked_metrics.append(label)
+            z_scores = np.abs(stats.zscore(metric_data[column].to_numpy(dtype=float), ddof=1))
+            for record_date, value, score in zip(metric_data["record_date"], metric_data[column], z_scores):
+                if score >= 2:
+                    outlier_rows.append(
+                        {
+                            "Tanggal": record_date,
+                            "Metrik": label,
+                            "Nilai": value,
+                            "|z|": round(float(score), 2),
+                        }
+                    )
+
+        if not checked_metrics:
+            st.info("Butuh minimal 7 catatan per metrik sebelum pola penyimpangan bisa dideteksi.")
+        elif outlier_rows:
+            st.dataframe(
+                pd.DataFrame(outlier_rows).sort_values("|z|", ascending=False),
+                hide_index=True,
+                alt="Daftar tanggal dengan nilai kesehatan yang menyimpang jauh dari kebiasaan",
+            )
+        else:
+            st.write(
+                ":material/check_circle: Tidak ada nilai yang menyimpang jauh pada metrik yang datanya sudah cukup."
+            )
+            st.caption(f"Metrik yang diperiksa: {', '.join(checked_metrics)}.")
 
     st.subheader("Tips dari catatan hari ini")
     tips = []
