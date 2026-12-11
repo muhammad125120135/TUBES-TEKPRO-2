@@ -3,9 +3,16 @@ from contextlib import closing
 from datetime import date, datetime, time
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+
 import numpy as np
 import pandas as pd
 import streamlit as st
+from matplotlib import dates as mdates
+from matplotlib import pyplot as plt
+from matplotlib.ticker import MaxNLocator
 from scipy import stats
 
 DB_PATH = Path(__file__).with_name("jadwal_harian.db")
@@ -110,6 +117,70 @@ def is_overdue(schedule_date: date, schedule_time: str, completed: int) -> bool:
     """Return whether an unfinished schedule's planned time has passed."""
     scheduled_at = datetime.combine(schedule_date, time.fromisoformat(schedule_time))
     return not completed and scheduled_at < datetime.now()
+
+
+def style_figure(figure: plt.Figure) -> plt.Figure:
+    """Make a Matplotlib figure blend in with the app theme."""
+    figure.patch.set_alpha(0)
+    for axes in figure.axes:
+        axes.set_facecolor("none")
+        axes.grid(axis="y", color="#C9D8C7", linewidth=0.8)
+        axes.set_axisbelow(True)
+        for side in ("top", "right"):
+            axes.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            axes.spines[side].set_color("#B8CEB4")
+        axes.tick_params(colors="#1C2B22", labelsize=9)
+        axes.xaxis.label.set_color("#1C2B22")
+        axes.yaxis.label.set_color("#1C2B22")
+        axes.title.set_color("#1C2B22")
+    return figure
+
+
+def render_health_trends(history: pd.DataFrame) -> None:
+    """Draw one Matplotlib trend chart per daily target metric."""
+    trend = history.sort_values("record_date").copy()
+    trend["record_date"] = pd.to_datetime(trend["record_date"])
+
+    figure, axes_list = plt.subplots(1, len(TARGET_METRICS), figsize=(11, 2.9), sharex=True)
+    for axes, (label, config) in zip(axes_list, TARGET_METRICS.items()):
+        series = trend[["record_date", config["column"]]].dropna()
+        axes.set_title(f"{label} — target {config['default']:g} {config['unit']}", fontsize=10)
+        axes.set_ylabel(config["unit"])
+        axes.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m"))
+        axes.tick_params(axis="x", labelsize=8)
+        if len(series) < 2:
+            axes.text(
+                0.5,
+                0.5,
+                "Butuh minimal 2 catatan",
+                ha="center",
+                va="center",
+                transform=axes.transAxes,
+                fontsize=9,
+                color="#5B6B60",
+            )
+            continue
+        axes.plot(
+            series["record_date"],
+            series[config["column"]],
+            color="#2F6B4F",
+            marker="o",
+            markersize=4,
+            linewidth=1.8,
+        )
+        axes.axhline(config["default"], color="#D99145", linestyle="--", linewidth=1.2)
+
+    style_figure(figure)
+    figure.tight_layout()
+    st.pyplot(
+        figure,
+        alt=(
+            "Tren jumlah langkah, durasi tidur, dan air minum per tanggal "
+            "dibandingkan target harian (garis putus-putus)."
+        ),
+    )
+    plt.close(figure)
 
 
 st.set_page_config(
@@ -254,23 +325,32 @@ else:
         [int(item.schedule_time.split(":")[0]) for item in schedules.itertuples(index=False)]
     )
     hour_counts, _ = np.histogram(schedule_hours, bins=np.arange(25))
-    st.bar_chart(
-        pd.Series(
-            hour_counts,
-            index=[f"{hour:02d}:00" for hour in range(24)],
-            name="Jumlah kegiatan",
-        ),
-        x_label="Jam",
-        y_label="Jumlah kegiatan",
-        color="#2F6B4F",
-        height=240,
-    )
 
     peak_count = int(hour_counts.max())
     peak_hours = np.flatnonzero(hour_counts == peak_count)
     peak_text = ", ".join(f"{hour:02d}:00" for hour in peak_hours[:3])
     if peak_hours.size > 3:
         peak_text += f", dan {peak_hours.size - 3} jam lain"
+
+    figure, axes = plt.subplots(figsize=(10, 2.6))
+    axes.bar(range(24), hour_counts, color="#2F6B4F", width=0.8)
+    axes.set_xticks(range(0, 24, 2))
+    axes.set_xticklabels([f"{hour:02d}:00" for hour in range(0, 24, 2)])
+    axes.set_xlabel("Jam")
+    axes.set_ylabel("Jumlah kegiatan")
+    axes.yaxis.set_major_locator(MaxNLocator(integer=True))
+    axes.set_ylim(0, peak_count + 1)
+    style_figure(figure)
+    figure.tight_layout()
+    st.pyplot(
+        figure,
+        alt=(
+            f"Sebaran {total} kegiatan per jam pada {selected_date:%d %B %Y}; "
+            f"puncaknya {peak_count} kegiatan di jam {peak_text}."
+        ),
+    )
+    plt.close(figure)
+
     st.write(
         f":material/schedule: **Jam tersibuk:** {peak_text} "
         f"({peak_count} kegiatan pada jam tersebut)."
@@ -396,6 +476,13 @@ else:
         hide_index=True,
         alt="Riwayat pengukuran kesehatan manual per tanggal, terbaru terlebih dahulu",
     )
+
+    st.subheader("Tren kesehatan")
+    st.caption(
+        "Nilai harian dibandingkan target: tidur 7 jam, 8.000 langkah, dan 8 gelas air "
+        "(garis putus-putus). Butuh minimal 2 catatan per metrik."
+    )
+    render_health_trends(health_history)
 
     st.subheader("Analisis kesehatan")
     st.caption(
